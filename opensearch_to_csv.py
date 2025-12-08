@@ -131,14 +131,15 @@ def get_date_based_indices(
     return indices
 
 
-def fetch_power_usage_data(
+def fetch_usage_data(
     client: OpenSearch,
     index: str,
     start_time: datetime,
     end_time: datetime,
     time_field: str = '@timestamp',
     hostnames: List[str] = None,
-    hostname_pattern: str = None
+    hostname_pattern: str = None,
+    term: str = 'powerUsage'
 ) -> List[Dict[str, Any]]:
     """
     OpenSearch에서 gpu.powerUsage 데이터 조회 (1분 단위로 집계)
@@ -151,10 +152,11 @@ def fetch_power_usage_data(
         time_field: 시간 필드명 (기본값: '@timestamp')
         hostnames: 필터링할 hostname 리스트 (None이면 모든 hostname)
         hostname_pattern: hostname 와일드카드 패턴 (예: "host-*")
-    
+        term: 필드 이름 (기본값: 'powerUsage')
     Returns:
         조회된 문서 리스트
     """
+
     must_clauses = [
         {
             "range": {
@@ -167,7 +169,7 @@ def fetch_power_usage_data(
         },
         {
             "exists": {
-                "field": "gpu.powerUsage"
+                "field": f"gpu.{term}"
             }
         }
     ]
@@ -253,7 +255,7 @@ def fetch_power_usage_data(
     return all_docs
 
 
-def process_data_to_pivot(docs: List[Dict[str, Any]], time_field: str = '@timestamp') -> pd.DataFrame:
+def process_data_to_pivot(docs: List[Dict[str, Any]], time_field: str = '@timestamp', term: str = 'powerUsage') -> pd.DataFrame:
     """
     문서 리스트를 피벗 테이블 형태로 변환
     gpu.powerUsage 값을 1분 단위로 집계하여 hostname별로 정리
@@ -269,23 +271,40 @@ def process_data_to_pivot(docs: List[Dict[str, Any]], time_field: str = '@timest
     
     for doc in docs:
         source = doc['_source']
+        # print (source)
         timestamp = source.get(time_field)
         hostname = source.get('hostname')
         
         # gpu.powerUsage 필드 접근 (중첩된 필드)
         # gpu가 객체인 경우와 배열인 경우 모두 처리
+
         gpu_data = source.get('gpu', {})
-        power_usage = None
+        power_usage = gpu_data.get(term)
         
-        if isinstance(gpu_data, dict):
-            # gpu가 단일 객체인 경우
+        '''
+        if term == 'powerUsage':
+            gpu_data = source.get('gpu', {})
             power_usage = gpu_data.get('powerUsage')
-        elif isinstance(gpu_data, list) and len(gpu_data) > 0:
-            # gpu가 배열인 경우, 첫 번째 GPU의 powerUsage 사용 (또는 합계)
-            # 여러 GPU의 합계를 사용하려면 아래 주석을 해제하고 위의 단일 값을 주석 처리
-            # power_usage = sum(g.get('powerUsage', 0) for g in gpu_data if isinstance(g, dict) and 'powerUsage' in g)
-            if isinstance(gpu_data[0], dict):
-                power_usage = gpu_data[0].get('powerUsage')
+        else:
+            gpu_data = source.get('gpus', {})
+
+            total_value = 0.0
+            if len(gpu_data) == 0:
+                power_usage = 0.0
+            else:
+                
+                try: 
+                    i = 0
+                    for each_gpu in gpu_data:
+                        total_value += each_gpu.get(term)
+                    power_usage = total_value / len(gpu_data)
+                except Exception as e:
+                    print (source)
+                    print (e)
+                    sys.exit(1)
+        '''
+        
+        
         
         if timestamp and hostname is not None and power_usage is not None:
             # 시간을 1분 단위로 반올림
@@ -300,7 +319,7 @@ def process_data_to_pivot(docs: List[Dict[str, Any]], time_field: str = '@timest
             data.append({
                 'timestamp': rounded_time,
                 'hostname': str(hostname),
-                'powerUsage': float(power_usage)
+                term: float(power_usage)
             })
     
     if not data:
@@ -310,13 +329,13 @@ def process_data_to_pivot(docs: List[Dict[str, Any]], time_field: str = '@timest
     df = pd.DataFrame(data)
     
     # 같은 시간, 같은 hostname에 대해 평균값 사용 (중복 처리)
-    df_grouped = df.groupby(['timestamp', 'hostname'])['powerUsage'].mean().reset_index()
+    df_grouped = df.groupby(['timestamp', 'hostname'])[term].mean().reset_index()
     
     # 피벗 테이블 생성: 행=시간, 열=hostname
     pivot_df = df_grouped.pivot_table(
         index='timestamp',
         columns='hostname',
-        values='powerUsage',
+        values=term,
         aggfunc='mean'
     )
     
@@ -362,7 +381,7 @@ def main():
     parser.add_argument('--hostname-pattern', default=None, help='hostname 와일드카드 패턴 (예: host-* 또는 *-gpu)')
     parser.add_argument('--no-ssl', action='store_true', help='SSL 비활성화')
     parser.add_argument('--no-verify', action='store_true', help='인증서 검증 비활성화')
-    
+    parser.add_argument('--term', default='powerUsage', help='필드 이름 (기본값: powerUsage)')
     args = parser.parse_args()
     
     # 시간 파싱
@@ -410,16 +429,17 @@ def main():
         sys.exit(1)
     
     # 데이터 조회
-    print("\n데이터 조회 중...")
+    print(f"\n{args.term} 데이터 조회 중...")
     try:
-        docs = fetch_power_usage_data(
+        docs = fetch_usage_data(
             client=client,
             index=args.index,
             start_time=start_time,
             end_time=end_time,
             time_field=args.time_field,
             hostnames=hostnames,
-            hostname_pattern=args.hostname_pattern
+            hostname_pattern=args.hostname_pattern,
+            term=args.term
         )
         print(f"조회된 문서 수: {len(docs)}")
     except Exception as e:
@@ -431,9 +451,9 @@ def main():
         sys.exit(1)
     
     # 데이터 처리 및 피벗 변환
-    print("\n데이터 처리 중...")
+    print(f"\n{args.term} 데이터 처리 중...")
     try:
-        pivot_df = process_data_to_pivot(docs, time_field=args.time_field)
+        pivot_df = process_data_to_pivot(docs, time_field=args.time_field, term=args.term)
         if pivot_df.empty:
             print("처리할 데이터가 없습니다.")
             sys.exit(1)
