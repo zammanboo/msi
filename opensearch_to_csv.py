@@ -198,11 +198,33 @@ def fetch_usage_data(
                 "must": must_clauses
             }
         },
-        "size": 10000,
-        "sort": [
-            {time_field: {"order": "asc"}}
-        ]
+        "size": 0,  # 문서는 필요 없고 집계만 필요
+        "aggs": {
+            "by_hostname": {
+                "terms": {
+                    "field": "hostname.keyword",
+                    "size": 10000
+                },
+                "aggs": {
+                    "power_over_time": {
+                        "date_histogram": {
+                            "field": time_field,
+                            "fixed_interval": "1m",
+                            "min_doc_count": 1
+                        },
+                        "aggs": {
+                            "avg_power_usage": {
+                                "avg": {
+                                    "field": f"gpu.{term}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+    
     
     all_docs = []
     
@@ -219,30 +241,38 @@ def fetch_usage_data(
     try:
         response = client.search(
             index=search_index,
-            body=query,
-            scroll='5m'
+            body=query
         )
         
-        scroll_id = response.get('_scroll_id')
-        hits = response['hits']['hits']
-        all_docs.extend(hits)
-        
-        # Scroll을 사용하여 모든 결과 가져오기
-        while len(hits) > 0:
-            response = client.scroll(
-                scroll_id=scroll_id,
-                scroll='1m'
-            )
-            scroll_id = response.get('_scroll_id')
-            hits = response['hits']['hits']
-            all_docs.extend(hits)
-        
-        # Scroll 컨텍스트 정리
-        if scroll_id:
-            try:
-                client.clear_scroll(scroll_id=scroll_id)
-            except:
-                pass
+        # Aggregation 결과를 문서 형태로 변환
+        if 'aggregations' in response and 'by_hostname' in response['aggregations']:
+            hostname_buckets = response['aggregations']['by_hostname'].get('buckets', [])
+            
+            for hostname_bucket in hostname_buckets:
+                hostname = hostname_bucket['key']
+                power_over_time_buckets = hostname_bucket.get('power_over_time', {}).get('buckets', [])
+                
+                for time_bucket in power_over_time_buckets:
+                    timestamp = time_bucket.get('key_as_string') or time_bucket.get('key')
+                    avg_power = time_bucket.get('avg_power_usage', {}).get('value')
+                    
+                    if avg_power is not None:
+                        # 시간 문자열을 datetime으로 변환
+                        if isinstance(timestamp, (int, float)):
+                            timestamp_dt = datetime.fromtimestamp(timestamp / 1000)
+                        else:
+                            try:
+                                timestamp_dt = datetime.fromisoformat(str(timestamp).replace('Z', '+00:00'))
+                            except:
+                                timestamp_dt = datetime.fromisoformat(str(timestamp))
+                        
+                        all_docs.append({
+                            '_source': {
+                                'hostname': hostname,
+                                time_field: timestamp_dt.isoformat(),
+                                f'gpu.{term}': avg_power
+                            }
+                        })
     except Exception as e:
         # 인덱스가 존재하지 않을 수 있으므로 에러 메시지 개선
         if 'index_not_found_exception' in str(e).lower() or 'no such index' in str(e).lower():
@@ -274,37 +304,7 @@ def process_data_to_pivot(docs: List[Dict[str, Any]], time_field: str = '@timest
         # print (source)
         timestamp = source.get(time_field)
         hostname = source.get('hostname')
-        
-        # gpu.powerUsage 필드 접근 (중첩된 필드)
-        # gpu가 객체인 경우와 배열인 경우 모두 처리
-
-        gpu_data = source.get('gpu', {})
-        power_usage = gpu_data.get(term)
-        
-        '''
-        if term == 'powerUsage':
-            gpu_data = source.get('gpu', {})
-            power_usage = gpu_data.get('powerUsage')
-        else:
-            gpu_data = source.get('gpus', {})
-
-            total_value = 0.0
-            if len(gpu_data) == 0:
-                power_usage = 0.0
-            else:
-                
-                try: 
-                    i = 0
-                    for each_gpu in gpu_data:
-                        total_value += each_gpu.get(term)
-                    power_usage = total_value / len(gpu_data)
-                except Exception as e:
-                    print (source)
-                    print (e)
-                    sys.exit(1)
-        '''
-        
-        
+        power_usage = source.get(f'gpu.{term}')
         
         if timestamp and hostname is not None and power_usage is not None:
             # 시간을 1분 단위로 반올림
