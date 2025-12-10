@@ -6,7 +6,8 @@ OpenSearch에서 powerUsage 데이터를 가져와서 CSV 파일로 변환하는
 
 import os
 import sys
-from datetime import datetime, timedelta
+import json
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 from opensearchpy import OpenSearch
 import pandas as pd
@@ -157,30 +158,35 @@ def fetch_usage_data(
         조회된 문서 리스트
     """
 
+    # 시간을 UTC로 변환 (Java 코드와 동일하게)
+    # start_time과 end_time이 timezone-aware가 아니면 UTC로 가정
+    if start_time.tzinfo is None:
+        start_time = start_time.replace(tzinfo=timezone.utc)
+    if end_time.tzinfo is None:
+        end_time = end_time.replace(tzinfo=timezone.utc)
+    
+    # UTC로 변환
+    start_time_utc = start_time.astimezone(timezone.utc)
+    end_time_utc = end_time.astimezone(timezone.utc)
+    
     must_clauses = [
         {
             "range": {
                 time_field: {
-                    "gte": start_time.isoformat(),
-                    "lte": end_time.isoformat(),
-                    "format": "strict_date_optional_time"
+                    "gte": start_time_utc.isoformat(),
+                    "lte": end_time_utc.isoformat()
                 }
-            }
-        },
-        {
-            "exists": {
-                "field": f"gpu.{term}"
             }
         }
     ]
     
     # hostname 필터 추가
     if hostnames:
-        # 특정 hostname 리스트
+        # 특정 hostname 리스트 (Java 코드와 동일하게 hostname.keyword 사용)
         print(f"  Hostname 필터: {len(hostnames)}개 ({', '.join(hostnames[:5])}{'...' if len(hostnames) > 5 else ''})")
         must_clauses.append({
             "terms": {
-                "hostname": hostnames
+                "hostname.keyword": hostnames
             }
         })
     elif hostname_pattern:
@@ -200,24 +206,32 @@ def fetch_usage_data(
         },
         "size": 0,  # 문서는 필요 없고 집계만 필요
         "aggs": {
-            "by_hostname": {
-                "terms": {
-                    "field": "hostname.keyword",
-                    "size": 10000
+            "page": {
+                "composite": {
+                    "size": 10000,
+                    "sources": [
+                    { 
+                        "host": { 
+                            "terms": { 
+                                "field": "hostname.keyword"
+                            }
+                        }
+                    },
+                    { 
+                        "minute": { 
+                        "date_histogram": { 
+                            "field": "@timestamp",
+                            "fixed_interval": "1m",
+                            "time_zone": "+09:00"
+                        }
+                        }
+                    }
+                    ]
                 },
                 "aggs": {
-                    "power_over_time": {
-                        "date_histogram": {
-                            "field": time_field,
-                            "fixed_interval": "1m",
-                            "min_doc_count": 1
-                        },
-                        "aggs": {
-                            "avg_power_usage": {
-                                "avg": {
-                                    "field": f"gpu.{term}"
-                                }
-                            }
+                    "avg_power_usage": { 
+                        "avg": { 
+                            "field": f"gpu.{term}"
                         }
                     }
                 }
@@ -239,40 +253,70 @@ def fetch_usage_data(
         print(f"  조회할 인덱스: {len(indices)}개")
     
     try:
-        response = client.search(
-            index=search_index,
-            body=query
-        )
+        # Composite aggregation은 pagination을 지원하므로 모든 페이지를 가져옴
+        after_key = None
         
-        # Aggregation 결과를 문서 형태로 변환
-        if 'aggregations' in response and 'by_hostname' in response['aggregations']:
-            hostname_buckets = response['aggregations']['by_hostname'].get('buckets', [])
+        while True:
+            # after_key가 있으면 다음 페이지 쿼리에 추가 (Java 코드와 동일하게)
+            if after_key:
+                query['aggs']['page']['composite']['after'] = after_key
             
-            for hostname_bucket in hostname_buckets:
-                hostname = hostname_bucket['key']
-                power_over_time_buckets = hostname_bucket.get('power_over_time', {}).get('buckets', [])
+            response = client.search(
+                index=search_index,
+                body=query
+            )
+            
+            # Composite aggregation 결과를 문서 형태로 변환
+            if 'aggregations' in response and 'page' in response['aggregations']:
+                page_agg = response['aggregations']['page']
+                buckets = page_agg.get('buckets', [])
                 
-                for time_bucket in power_over_time_buckets:
-                    timestamp = time_bucket.get('key_as_string') or time_bucket.get('key')
-                    avg_power = time_bucket.get('avg_power_usage', {}).get('value')
+                for bucket in buckets:
+                    key = bucket.get('key', {})
+                    hostname = key.get('host')
+                    minute_timestamp = key.get('minute')  # epoch millis (UTC)
+                    avg_power_agg = bucket.get('avg_power_usage', {})
+                    avg_power = avg_power_agg.get('value')
                     
-                    if avg_power is not None:
-                        # 시간 문자열을 datetime으로 변환
-                        if isinstance(timestamp, (int, float)):
-                            timestamp_dt = datetime.fromtimestamp(timestamp / 1000)
-                        else:
-                            try:
-                                timestamp_dt = datetime.fromisoformat(str(timestamp).replace('Z', '+00:00'))
-                            except:
-                                timestamp_dt = datetime.fromisoformat(str(timestamp))
+                    # hostname과 timestamp는 필수, avg_power는 None일 수 있음 (데이터가 없는 경우)
+                    if hostname is not None and minute_timestamp is not None:
+                        # Java 코드와 동일: epoch millis를 KST(+09:00)로 변환
+                        try:
+                            # minute_timestamp는 epoch millis (UTC)
+                            if isinstance(minute_timestamp, (int, float)):
+                                # UTC epoch millis를 KST로 변환
+                                timestamp_utc = datetime.fromtimestamp(minute_timestamp / 1000, tz=timezone.utc)
+                                timestamp_kst = timestamp_utc.astimezone(timezone(timedelta(hours=9)))
+                            else:
+                                # 문자열인 경우 파싱
+                                timestamp_str = str(minute_timestamp)
+                                if 'Z' in timestamp_str:
+                                    timestamp_utc = datetime.fromisoformat(timestamp_str.replace('Z', '+00:00'))
+                                else:
+                                    timestamp_utc = datetime.fromisoformat(timestamp_str)
+                                timestamp_kst = timestamp_utc.astimezone(timezone(timedelta(hours=9)))
+                        except Exception as e:
+                            print(f"경고: 시간 파싱 실패 - {minute_timestamp}, 에러: {e}")
+                            continue
+                        
+                        # avg_power가 None이면 0으로 설정 (데이터가 없는 경우)
+                        # 소수점 둘째자리로 반올림
+                        power_value = round(avg_power if avg_power is not None else 0.0, 2)
                         
                         all_docs.append({
                             '_source': {
                                 'hostname': hostname,
-                                time_field: timestamp_dt.isoformat(),
-                                f'gpu.{term}': avg_power
+                                time_field: timestamp_kst.isoformat(),
+                                f'gpu.{term}': power_value
                             }
                         })
+                
+                # 다음 페이지가 있는지 확인 (Java 코드와 동일하게)
+                after_key = page_agg.get('after_key')
+                if not after_key:
+                    break
+            else:
+                break
     except Exception as e:
         # 인덱스가 존재하지 않을 수 있으므로 에러 메시지 개선
         if 'index_not_found_exception' in str(e).lower() or 'no such index' in str(e).lower():
@@ -319,7 +363,7 @@ def process_data_to_pivot(docs: List[Dict[str, Any]], time_field: str = '@timest
             data.append({
                 'timestamp': rounded_time,
                 'hostname': str(hostname),
-                term: float(power_usage)
+                term: round(float(power_usage), 2)
             })
     
     if not data:
@@ -343,6 +387,10 @@ def process_data_to_pivot(docs: List[Dict[str, Any]], time_field: str = '@timest
     pivot_df.reset_index(inplace=True)
     pivot_df['timestamp'] = pivot_df['timestamp'].dt.strftime('%Y-%m-%d %H:%M:%S')
     pivot_df.set_index('timestamp', inplace=True)
+    
+    # 모든 숫자 컬럼을 소수점 둘째자리로 반올림
+    numeric_columns = pivot_df.select_dtypes(include=['float64', 'float32', 'int64', 'int32']).columns
+    pivot_df[numeric_columns] = pivot_df[numeric_columns].round(2)
     
     return pivot_df
 
@@ -379,15 +427,39 @@ def main():
     parser.add_argument('--time-field', default='@timestamp', help='시간 필드명 (기본값: @timestamp)')
     parser.add_argument('--hostnames', default=None, help='필터링할 hostname 리스트 (쉼표로 구분, 예: host1,host2,host3)')
     parser.add_argument('--hostname-pattern', default=None, help='hostname 와일드카드 패턴 (예: host-* 또는 *-gpu)')
+    parser.add_argument('--hostname-type', default='all', help='hostname 타입 (all, lg, upstage)')
     parser.add_argument('--no-ssl', action='store_true', help='SSL 비활성화')
     parser.add_argument('--no-verify', action='store_true', help='인증서 검증 비활성화')
     parser.add_argument('--term', default='powerUsage', help='필드 이름 (기본값: powerUsage)')
     args = parser.parse_args()
     
-    # 시간 파싱
+    # 시간 파싱 (입력 시간은 KST로 해석)
     try:
-        start_time = datetime.fromisoformat(args.start_time.replace('Z', '+00:00'))
-        end_time = datetime.fromisoformat(args.end_time.replace('Z', '+00:00'))
+        # 입력 시간 파싱
+        start_time_str = args.start_time.replace('Z', '+00:00')
+        end_time_str = args.end_time.replace('Z', '+00:00')
+        
+        # timezone 정보가 없으면 KST로 가정
+        kst = timezone(timedelta(hours=9))
+        
+        try:
+            start_time = datetime.fromisoformat(start_time_str)
+            end_time = datetime.fromisoformat(end_time_str)
+        except ValueError:
+            # ISO 형식이 아닌 경우 직접 파싱 시도
+            start_time = datetime.strptime(args.start_time, '%Y-%m-%dT%H:%M:%S')
+            end_time = datetime.strptime(args.end_time, '%Y-%m-%dT%H:%M:%S')
+        
+        # timezone 정보가 없으면 KST로 설정
+        if start_time.tzinfo is None:
+            start_time = start_time.replace(tzinfo=kst)
+        if end_time.tzinfo is None:
+            end_time = end_time.replace(tzinfo=kst)
+        
+        # KST를 UTC로 변환 (데이터는 UTC로 저장되어 있으므로)
+        start_time_utc = start_time.astimezone(timezone.utc)
+        end_time_utc = end_time.astimezone(timezone.utc)
+        
     except ValueError as e:
         print(f"시간 형식 오류: {e}")
         print("올바른 형식: 2024-01-01T00:00:00 또는 2024-01-01T00:00:00Z")
@@ -402,11 +474,21 @@ def main():
         host = args.host or os.getenv('OPENSEARCH_HOST', 'localhost')
         print(f"  호스트: {host}:{args.port}")
     print(f"  인덱스: {args.index}")
-    print(f"  시간 범위: {start_time} ~ {end_time}")
+    print(f"  입력 시간 (KST): {start_time} ~ {end_time}")
+    print(f"  조회 시간 (UTC): {start_time_utc} ~ {end_time_utc}")
     
-    # hostname 필터 파싱
-    # hostnames = [f"gsvp-msi-gpu{num:03d}" for num in range(1, 65)]
+
     hostnames = None
+    # hostname 필터 파싱
+    if args.hostname_type == 'all':
+        hostnames = [f"gsvp-msi-gpu{num:03d}" for num in range(1, 128)]
+    elif args.hostname_type == 'upstage':
+        hostnames = [f"gsvp-msi-gpu{num:03d}" for num in range(65, 128)]
+    elif args.hostname_type == 'lg':
+        hostnames = [f"gsvp-msi-gpu{num:03d}" for num in range(1, 65)]
+    else:
+        hostnames = None
+
     if args.hostnames:
         hostnames = [h.strip() for h in args.hostnames.split(',') if h.strip()]
         print(f"  Hostname 필터: {len(hostnames)}개 ({', '.join(hostnames[:5])}{'...' if len(hostnames) > 5 else ''})")
@@ -428,14 +510,14 @@ def main():
         print(f"OpenSearch 연결 실패: {e}")
         sys.exit(1)
     
-    # 데이터 조회
+    # 데이터 조회 (UTC 시간으로 전달)
     print(f"\n{args.term} 데이터 조회 중...")
     try:
         docs = fetch_usage_data(
             client=client,
             index=args.index,
-            start_time=start_time,
-            end_time=end_time,
+            start_time=start_time_utc,
+            end_time=end_time_utc,
             time_field=args.time_field,
             hostnames=hostnames,
             hostname_pattern=args.hostname_pattern,
